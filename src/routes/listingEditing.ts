@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
 import { unlink } from "node:fs/promises";
 import path from "node:path";
 import { Router } from "express";
@@ -8,6 +7,7 @@ import multer from "multer";
 import type { RowDataPacket } from "../db.js";
 import { pool } from "../db.js";
 import { requireAuth, requireRole } from "../auth.js";
+import { uploadImage, deleteImageByUrl } from "../cloudinary.js";
 
 export const listingEditingRouter = Router();
 
@@ -16,31 +16,32 @@ listingEditingRouter.use(requireAuth, requireRole("owner"));
 
 const PROPERTY_TYPES = ["boarding_house", "studio", "apartment", "condo", "house", "other"];
 const MAX_PHOTOS = 10;
-const UPLOAD_DIR = path.resolve("uploads");
-const EXTENSIONS: Record<string, string> = {
-  "image/jpeg": ".jpg",
-  "image/png": ".png",
-  "image/webp": ".webp",
-};
+const UPLOAD_DIR = path.resolve("uploads"); // only used for photos saved before Cloudinary
+const ALLOWED_TYPES = ["image/jpeg", "image/png", "image/webp"];
 
-mkdirSync(UPLOAD_DIR, { recursive: true });
-
+// Photos are kept in memory, then sent straight to Cloudinary.
 const upload = multer({
-  storage: multer.diskStorage({
-    destination: UPLOAD_DIR,
-    filename: (_req, file, cb) => cb(null, randomUUID() + (EXTENSIONS[file.mimetype] ?? "")),
-  }),
-  limits: { fileSize: 5 * 1024 * 1024 },
-  fileFilter: (_req, file, cb) => cb(null, file.mimetype in EXTENSIONS),
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 12 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => cb(null, ALLOWED_TYPES.includes(file.mimetype)),
 });
 
 function uploadOne(req: Request, res: Response, next: NextFunction) {
   upload.single("photo")(req, res, (err: unknown) => {
     if (err) {
-      return res.status(400).json({ error: "Photo must be a JPG, PNG, or WebP under 5 MB." });
+      return res.status(400).json({ error: "Photo must be a JPG, PNG, or WebP under 12 MB." });
     }
     next();
   });
+}
+
+// Deletes a photo from Cloudinary, or from the local folder for older photos.
+async function removeStoredFile(url: string) {
+  if (url.startsWith("http")) {
+    await deleteImageByUrl(url);
+  } else {
+    await unlink(path.join(UPLOAD_DIR, path.basename(url))).catch(() => {});
+  }
 }
 
 // Returns the listing only if this owner owns it.
@@ -148,36 +149,47 @@ listingEditingRouter.patch("/:id", async (req, res) => {
 });
 
 // DELETE /api/owner/listings/:id
-// Deletes any listing this owner owns. Blocked when a lease or payment is on record,
-// because those are kept as records. Inquiries, applications, viewings, and photos are removed with it.
+// Removes the listing and everything attached to it, in one transaction.
 listingEditingRouter.delete("/:id", async (req, res) => {
   const listingId = String(req.params.id ?? "");
   const listing = await ownListing(listingId, req.user!.id);
   if (!listing) return res.status(404).json({ error: "Listing not found." });
-
-  const [records] = await pool.query<RowDataPacket[]>(
-    `SELECT
-       (SELECT COUNT(*)::int FROM leases WHERE listing_id = ?) AS leases,
-       (SELECT COUNT(*)::int FROM payments WHERE listing_id = ?) AS payments`,
-    [listing.id, listing.id]
-  );
-  const counts = records[0];
-  if (Number(counts?.leases ?? 0) > 0 || Number(counts?.payments ?? 0) > 0) {
-    return res.status(409).json({
-      error: "This listing has a lease or payment on record, so it can't be deleted.",
-    });
-  }
 
   const [photos] = await pool.query<RowDataPacket[]>(
     "SELECT storage_url FROM listing_media WHERE listing_id = ?",
     [listing.id]
   );
 
-  await pool.query("DELETE FROM listings WHERE id = ?", [listing.id]);
+  const db = await pool.getConnection();
+  try {
+    await db.beginTransaction();
+    const id = listing.id;
+
+    // Children first, then the listing itself.
+    await db.query("DELETE FROM payments WHERE listing_id = ?", [id]);
+    await db.query("DELETE FROM leases WHERE listing_id = ?", [id]);
+    await db.query(
+      "DELETE FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE listing_id = ?)",
+      [id]
+    );
+    await db.query("DELETE FROM conversations WHERE listing_id = ?", [id]);
+    await db.query("DELETE FROM viewings WHERE listing_id = ?", [id]);
+    await db.query("DELETE FROM applications WHERE listing_id = ?", [id]);
+    await db.query("DELETE FROM saved_listings WHERE listing_id = ?", [id]);
+    await db.query("DELETE FROM listing_media WHERE listing_id = ?", [id]);
+    await db.query("DELETE FROM listings WHERE id = ?", [id]);
+
+    await db.commit();
+  } catch (err) {
+    await db.rollback();
+    throw err;
+  } finally {
+    db.release();
+  }
 
   // Remove the photo files only after the database delete succeeds.
   for (const photo of photos) {
-    await unlink(path.join(UPLOAD_DIR, path.basename(photo.storage_url))).catch(() => {});
+    await removeStoredFile(photo.storage_url);
   }
 
   return res.json({ deleted: true });
@@ -187,18 +199,10 @@ listingEditingRouter.delete("/:id", async (req, res) => {
 // Form field "photo". Up to 10 photos per listing.
 listingEditingRouter.post("/:id/photos", uploadOne, async (req, res) => {
   const listingId = String(req.params.id ?? "");
-  const discardFile = async () => {
-    if (req.file) await unlink(req.file.path).catch(() => {});
-  };
 
   const listing = await ownListing(listingId, req.user!.id);
-  if (!listing) {
-    await discardFile();
-    return res.status(404).json({ error: "Listing not found." });
-  }
-  if (!req.file) {
-    return res.status(400).json({ error: "Choose a JPG, PNG, or WebP image." });
-  }
+  if (!listing) return res.status(404).json({ error: "Listing not found." });
+  if (!req.file) return res.status(400).json({ error: "Choose a JPG, PNG, or WebP image." });
 
   const [countRows] = await pool.query<RowDataPacket[]>(
     "SELECT COUNT(*)::int AS n FROM listing_media WHERE listing_id = ? AND media_type = 'photo'",
@@ -206,12 +210,17 @@ listingEditingRouter.post("/:id/photos", uploadOne, async (req, res) => {
   );
   const count = Number(countRows[0]?.n ?? 0);
   if (count >= MAX_PHOTOS) {
-    await discardFile();
     return res.status(409).json({ error: `A listing can have up to ${MAX_PHOTOS} photos.` });
   }
 
+  let url: string;
+  try {
+    url = await uploadImage(req.file.buffer);
+  } catch {
+    return res.status(502).json({ error: "The photo couldn't be uploaded. Try again in a moment." });
+  }
+
   const photoId = randomUUID();
-  const url = `/uploads/${req.file.filename}`;
   await pool.query(
     `INSERT INTO listing_media (id, listing_id, media_type, storage_url, sort_order)
      VALUES (?, ?, 'photo', ?, ?)`,
@@ -234,7 +243,7 @@ listingEditingRouter.delete("/:id/photos/:photoId", async (req, res) => {
   if (!photo) return res.status(404).json({ error: "Photo not found." });
 
   await pool.query("DELETE FROM listing_media WHERE id = ?", [photo.id]);
-  await unlink(path.join(UPLOAD_DIR, path.basename(photo.storage_url))).catch(() => {});
+  await removeStoredFile(photo.storage_url);
   return res.json({ deleted: true });
 });
 

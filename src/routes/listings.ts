@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
+import type { Request } from "express";
 import { Router } from "express";
+import jwt from "jsonwebtoken";
 import type { RowDataPacket } from "../db.js";
 import { pool } from "../db.js";
 import { requireAuth, requireRole } from "../auth.js";
@@ -24,6 +26,20 @@ const SORT_ORDERS = new Map<string, string>([
   ["newest", "l.published_at DESC NULLS LAST"],
   ["featured", "l.is_featured DESC, l.monthly_rent ASC"],
 ]);
+
+// Returns the logged-in user's id if a valid token was sent, otherwise null.
+// Anonymous visitors still work; they just aren't identified.
+function optionalUserId(req: Request): string | null {
+  const header = req.headers.authorization ?? "";
+  const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+  if (!token) return null;
+  try {
+    const payload = jwt.verify(token, process.env.JWT_SECRET!) as { id?: string; sub?: string };
+    return payload.id ?? payload.sub ?? null;
+  } catch {
+    return null;
+  }
+}
 
 // GET /api/listings?q=Lahug&barangay=Lahug&propertyType=studio&maxRent=10000
 //   &bedrooms=studio|0|1|2|3+&amenities=aircon,wifi&sort=rent_asc
@@ -85,12 +101,13 @@ listingsRouter.get("/", async (req, res) => {
 });
 
 // GET /api/listings/:id (the address is never returned here)
+// The view is counted only for visitors who don't own the listing.
 listingsRouter.get("/:id", async (req, res) => {
   const listingId = String(req.params.id ?? "");
   if (!UUID_RE.test(listingId)) return res.status(404).json({ error: "Not found" });
 
   const [rows] = await pool.query<RowDataPacket[]>(
-    `SELECT l.id, l.title, l.description, loc.city, loc.barangay, l.property_type,
+    `SELECT l.id, l.owner_id, l.title, l.description, loc.city, loc.barangay, l.property_type,
             l.monthly_rent, l.bedrooms, l.is_furnished, l.has_aircon, l.has_wifi,
             l.has_parking, l.has_gym, l.house_rules, l.verification, l.view_count
      FROM listings l
@@ -98,16 +115,23 @@ listingsRouter.get("/:id", async (req, res) => {
      WHERE l.id = ? AND l.status = 'active'`,
     [listingId]
   );
-  if (rows.length === 0) return res.status(404).json({ error: "Not found" });
+  const row = rows[0];
+  if (!row) return res.status(404).json({ error: "Not found" });
 
-  await pool.query("UPDATE listings SET view_count = view_count + 1 WHERE id = ?", [listingId]);
+  const { owner_id, ...listing } = row;
+
+  // Owners previewing their own listing don't inflate the count.
+  if (optionalUserId(req) !== owner_id) {
+    await pool.query("UPDATE listings SET view_count = view_count + 1 WHERE id = ?", [listingId]);
+    listing.view_count = Number(listing.view_count ?? 0) + 1;
+  }
 
   const [tours] = await pool.query<RowDataPacket[]>(
     "SELECT storage_url FROM listing_media WHERE listing_id = ? AND media_type = 'tour_360' LIMIT 1",
     [listingId]
   );
 
-  res.json({ ...rows[0], walkthroughUrl: tours[0]?.storage_url ?? null });
+  res.json({ ...listing, walkthroughUrl: tours[0]?.storage_url ?? null });
 });
 
 // GET /api/listings/:id/address
